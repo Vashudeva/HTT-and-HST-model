@@ -1,0 +1,348 @@
+import csv, math, zipfile, re, os
+import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
+
+folder = r"F:\InSAR_122\Cancano diga, Adda River\Outputs\HTT &HST"
+
+displacement_file = os.path.join(folder, "InSAR_Displacement_Dates.csv")
+water_file = os.path.join(folder, "Invaso CANCANO 2020-25.xlsx")
+temperature_file = os.path.join(folder, "Valore medio Giornaliero.txt")
+
+out_merged = os.path.join(folder, "HTT_HST_merged_data.csv")
+out_coeff = os.path.join(folder, "HTT_HST_coefficients.csv")
+out_pred = os.path.join(folder, "HTT_HST_predictions.csv")
+out_svg = os.path.join(folder, "HTT_HST_graph.svg")
+
+
+def parse_date(x):
+    x = str(x).strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(x[:10], fmt).date()
+        except:
+            pass
+    try:
+        v = float(x)
+        if v > 20000:
+            return (datetime(1899, 12, 30) + timedelta(days=v)).date()
+    except:
+        pass
+    return None
+
+
+def to_float(x):
+    try:
+        return float(str(x).replace(",", ".").strip())
+    except:
+        return None
+
+
+def read_csv_two_columns(path):
+    rows = []
+    with open(path, "r", encoding="utf-8-sig") as f:
+        sample = f.read(2048)
+        f.seek(0)
+        delimiter = ";" if sample.count(";") > sample.count(",") else ","
+        reader = csv.reader(f, delimiter=delimiter)
+        header = next(reader, None)
+
+        for r in reader:
+            if len(r) < 2:
+                continue
+            d = parse_date(r[0])
+            v = to_float(r[1])
+            if d and v is not None:
+                rows.append((d, v))
+    return rows
+
+
+def read_txt_two_columns(path):
+    rows = []
+    with open(path, "r", encoding="utf-8-sig", errors="ignore") as f:
+        for line in f:
+            parts = re.split(r"[;\t, ]+", line.strip())
+            parts = [p for p in parts if p]
+            if len(parts) < 2:
+                continue
+
+            d = parse_date(parts[0])
+            v = None
+
+            for p in parts[1:]:
+                v = to_float(p)
+                if v is not None:
+                    break
+
+            if d and v is not None:
+                rows.append((d, v))
+    return rows
+
+
+def read_xlsx_first_two_useful_columns(path):
+    z = zipfile.ZipFile(path)
+
+    shared = []
+    if "xl/sharedStrings.xml" in z.namelist():
+        root = ET.fromstring(z.read("xl/sharedStrings.xml"))
+        ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        for si in root.findall("a:si", ns):
+            texts = [t.text or "" for t in si.findall(".//a:t", ns)]
+            shared.append("".join(texts))
+
+    sheet_name = "xl/worksheets/sheet1.xml"
+    root = ET.fromstring(z.read(sheet_name))
+    ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+    raw_rows = []
+
+    for row in root.findall(".//a:row", ns):
+        vals = []
+        for c in row.findall("a:c", ns):
+            t = c.attrib.get("t")
+            v = c.find("a:v", ns)
+            if v is None:
+                vals.append("")
+                continue
+            val = v.text
+            if t == "s":
+                val = shared[int(val)]
+            vals.append(val)
+        raw_rows.append(vals)
+
+    useful = []
+
+    for r in raw_rows:
+        found_date = None
+        found_num = None
+
+        for item in r:
+            d = parse_date(item)
+            if d:
+                found_date = d
+                break
+
+        for item in r:
+            num = to_float(item)
+            if num is not None:
+                if not (num > 20000):
+                    found_num = num
+                    break
+
+        if found_date and found_num is not None:
+            useful.append((found_date, found_num))
+
+    return useful
+
+
+def nearest_value(rows, target_date, max_days=3):
+    best = None
+    best_diff = 999999
+
+    for d, v in rows:
+        diff = abs((d - target_date).days)
+        if diff < best_diff:
+            best_diff = diff
+            best = v
+
+    if best_diff <= max_days:
+        return best
+    return None
+
+
+def transpose(A):
+    return list(map(list, zip(*A)))
+
+
+def matmul(A, B):
+    return [[sum(A[i][k] * B[k][j] for k in range(len(B))) for j in range(len(B[0]))] for i in range(len(A))]
+
+
+def inverse_matrix(A):
+    n = len(A)
+    M = [A[i][:] + [1 if i == j else 0 for j in range(n)] for i in range(n)]
+
+    for i in range(n):
+        pivot = M[i][i]
+        if abs(pivot) < 1e-12:
+            for j in range(i + 1, n):
+                if abs(M[j][i]) > abs(pivot):
+                    M[i], M[j] = M[j], M[i]
+                    pivot = M[i][i]
+                    break
+
+        if abs(pivot) < 1e-12:
+            raise ValueError("Matrix inversion failed. Check data columns.")
+
+        for j in range(2 * n):
+            M[i][j] /= pivot
+
+        for k in range(n):
+            if k != i:
+                factor = M[k][i]
+                for j in range(2 * n):
+                    M[k][j] -= factor * M[i][j]
+
+    return [row[n:] for row in M]
+
+
+def ols(X, y):
+    XT = transpose(X)
+    XTX = matmul(XT, X)
+    XTY = matmul(XT, [[v] for v in y])
+    beta = matmul(inverse_matrix(XTX), XTY)
+    beta = [b[0] for b in beta]
+
+    pred = [sum(beta[j] * X[i][j] for j in range(len(beta))) for i in range(len(X))]
+    mean_y = sum(y) / len(y)
+    ss_res = sum((y[i] - pred[i]) ** 2 for i in range(len(y)))
+    ss_tot = sum((v - mean_y) ** 2 for v in y)
+    r2 = 1 - ss_res / ss_tot
+
+    return beta, pred, r2
+
+
+disp = read_csv_two_columns(displacement_file)
+water = read_xlsx_first_two_useful_columns(water_file)
+temp = read_txt_two_columns(temperature_file)
+
+merged = []
+
+start_date = disp[0][0]
+
+for d, displacement in disp:
+    hw = nearest_value(water, d, 3)
+    tt = nearest_value(temp, d, 3)
+
+    if hw is not None and tt is not None:
+        t_days = (d - start_date).days
+        t_years = t_days / 365.25
+        merged.append((d, t_days, t_years, displacement, hw, tt))
+
+if len(merged) < 20:
+    raise ValueError("Too few matched records. Check date formats of water or temperature files.")
+
+# Normalize water level to avoid numerical problem
+mean_hw = sum(r[4] for r in merged) / len(merged)
+H = [r[4] - mean_hw for r in merged]
+
+y = [r[3] for r in merged]
+
+X_hst = []
+X_htt = []
+
+for i, r in enumerate(merged):
+    d, t_days, t_years, disp_mm, hw_raw, T = r
+    h = H[i]
+
+    X_hst.append([
+        math.cos(2 * math.pi * t_days / 365.25),
+        math.sin(2 * math.pi * t_days / 365.25),
+        h,
+        h ** 2,
+        h ** 3,
+        h ** 4,
+        t_years,
+        1
+    ])
+
+    X_htt.append([
+        T,
+        1,
+        h,
+        h ** 2,
+        h ** 3,
+        h ** 4,
+        t_years
+    ])
+
+beta_hst, pred_hst, r2_hst = ols(X_hst, y)
+beta_htt, pred_htt, r2_htt = ols(X_htt, y)
+
+with open(out_merged, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["Date", "t_days", "t_years", "Displacement_mm", "WaterLevel", "Temperature"])
+    for r in merged:
+        w.writerow([r[0], r[1], r[2], r[3], r[4], r[5]])
+
+with open(out_pred, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["Date", "Observed_Displacement_mm", "HST_Model_mm", "HTT_Model_mm", "HST_Residual_mm", "HTT_Residual_mm"])
+    for i, r in enumerate(merged):
+        w.writerow([r[0], y[i], pred_hst[i], pred_htt[i], y[i] - pred_hst[i], y[i] - pred_htt[i]])
+
+with open(out_coeff, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["Model", "Coefficient", "Value"])
+    names_hst = ["a_cos", "b_sin", "c_H", "d_H2", "e_H3", "f_H4", "g_time_year", "h_constant"]
+    names_htt = ["a_temperature", "b_constant", "c_H", "d_H2", "e_H3", "f_H4", "g_time_year"]
+
+    for n, v in zip(names_hst, beta_hst):
+        w.writerow(["HST", n, v])
+    w.writerow(["HST", "R2", r2_hst])
+
+    for n, v in zip(names_htt, beta_htt):
+        w.writerow(["HTT", n, v])
+    w.writerow(["HTT", "R2", r2_htt])
+
+
+def make_svg(dates, obs, hst, htt, path):
+    W, Hh = 1200, 650
+    left, right, top, bottom = 80, 40, 40, 80
+
+    vals = obs + hst + htt
+    ymin, ymax = min(vals), max(vals)
+    pad = (ymax - ymin) * 0.1
+    ymin -= pad
+    ymax += pad
+
+    def x(i):
+        return left + i * (W - left - right) / (len(dates) - 1)
+
+    def ypix(v):
+        return top + (ymax - v) * (Hh - top - bottom) / (ymax - ymin)
+
+    def polyline(values, color):
+        pts = " ".join(f"{x(i):.1f},{ypix(v):.1f}" for i, v in enumerate(values))
+        return f'<polyline points="{pts}" fill="none" stroke="{color}" stroke-width="2"/>'
+
+    circles = "\n".join(
+        f'<circle cx="{x(i):.1f}" cy="{ypix(obs[i]):.1f}" r="3" fill="black"/>'
+        for i in range(len(obs))
+    )
+
+    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{Hh}">
+<rect width="100%" height="100%" fill="white"/>
+<text x="{W/2}" y="25" text-anchor="middle" font-size="20">Sentinel Descending: HST and HTT displacement model</text>
+<line x1="{left}" y1="{top}" x2="{left}" y2="{Hh-bottom}" stroke="black"/>
+<line x1="{left}" y1="{Hh-bottom}" x2="{W-right}" y2="{Hh-bottom}" stroke="black"/>
+<text x="20" y="{Hh/2}" transform="rotate(-90 20,{Hh/2})" font-size="16">Displacement mm</text>
+<text x="{W/2}" y="{Hh-25}" text-anchor="middle" font-size="16">Date</text>
+{circles}
+{polyline(hst, "green")}
+{polyline(htt, "magenta")}
+<circle cx="900" cy="55" r="4" fill="black"/><text x="915" y="60" font-size="14">Observed InSAR</text>
+<line x1="900" y1="80" x2="930" y2="80" stroke="green" stroke-width="3"/><text x="940" y="85" font-size="14">HST</text>
+<line x1="900" y1="105" x2="930" y2="105" stroke="magenta" stroke-width="3"/><text x="940" y="110" font-size="14">HTT</text>
+<text x="{left}" y="{Hh-50}" font-size="12">{dates[0]}</text>
+<text x="{W-right-100}" y="{Hh-50}" font-size="12">{dates[-1]}</text>
+</svg>'''
+
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(svg)
+
+
+make_svg(
+    [str(r[0]) for r in merged],
+    y,
+    pred_hst,
+    pred_htt,
+    out_svg
+)
+
+print("Finished")
+print("Merged data:", out_merged)
+print("Prediction table:", out_pred)
+print("Coefficient table:", out_coeff)
+print("Graph:", out_svg)
+print("HST R2:", r2_hst)
+print("HTT R2:", r2_htt)
