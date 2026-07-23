@@ -1,0 +1,336 @@
+import csv
+import math
+import os
+from datetime import datetime
+
+folder = r"F:\InSAR_122\Cancano diga, Adda River\Outputs\HTT &HST"
+
+input_file = os.path.join(folder, "HTT_HST_merged_data.csv")
+
+out_metrics_long = os.path.join(folder, "HTT_HST_temporal_validation_metrics_long.csv")
+out_metrics_table = os.path.join(folder, "HTT_HST_temporal_validation_table.csv")
+out_predictions = os.path.join(folder, "HTT_HST_temporal_validation_predictions.csv")
+
+# Calibration and validation periods
+calibration_start = datetime(2020, 1, 1).date()
+calibration_end = datetime(2023, 12, 31).date()
+
+validation_start = datetime(2024, 1, 1).date()
+validation_end = datetime(2025, 12, 31).date()
+
+
+def to_float(x):
+    return float(str(x).replace(",", ".").strip())
+
+
+def read_data(path):
+    rows = []
+
+    with open(path, "r", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+
+        for r in reader:
+            d = datetime.strptime(r["Date"][:10], "%Y-%m-%d").date()
+
+            rows.append({
+                "Date": d,
+                "Displacement_mm": to_float(r["Displacement_mm"]),
+                "WaterLevel": to_float(r["WaterLevel"]),
+                "Temperature": to_float(r["Temperature"])
+            })
+
+    rows.sort(key=lambda x: x["Date"])
+    return rows
+
+
+def transpose(A):
+    return list(map(list, zip(*A)))
+
+
+def matmul(A, B):
+    return [
+        [
+            sum(A[i][k] * B[k][j] for k in range(len(B)))
+            for j in range(len(B[0]))
+        ]
+        for i in range(len(A))
+    ]
+
+
+def inverse_matrix(A):
+    n = len(A)
+    M = [A[i][:] + [1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+
+    for i in range(n):
+        pivot_row = i
+        pivot_value = abs(M[i][i])
+
+        for r in range(i + 1, n):
+            if abs(M[r][i]) > pivot_value:
+                pivot_value = abs(M[r][i])
+                pivot_row = r
+
+        if pivot_value < 1e-12:
+            raise ValueError(
+                "Matrix inversion failed. The calibration design matrix is nearly singular. "
+                "This may be caused by strong correlation among water level, temperature, seasonality and time."
+            )
+
+        if pivot_row != i:
+            M[i], M[pivot_row] = M[pivot_row], M[i]
+
+        pivot = M[i][i]
+
+        for j in range(2 * n):
+            M[i][j] /= pivot
+
+        for r in range(n):
+            if r != i:
+                factor = M[r][i]
+                for j in range(2 * n):
+                    M[r][j] -= factor * M[i][j]
+
+    return [row[n:] for row in M]
+
+
+def ols_fit(X, y):
+    XT = transpose(X)
+    XTX = matmul(XT, X)
+    XTY = matmul(XT, [[v] for v in y])
+    beta_matrix = matmul(inverse_matrix(XTX), XTY)
+    beta = [b[0] for b in beta_matrix]
+    return beta
+
+
+def predict(X, beta):
+    return [
+        sum(beta[j] * X[i][j] for j in range(len(beta)))
+        for i in range(len(X))
+    ]
+
+
+def calculate_metrics(y, yhat, k):
+    n = len(y)
+    residuals = [y[i] - yhat[i] for i in range(n)]
+
+    sse = sum(r ** 2 for r in residuals)
+    mse = sse / n
+    rmse = math.sqrt(mse)
+    mae = sum(abs(r) for r in residuals) / n
+
+    mean_y = sum(y) / n
+    sst = sum((v - mean_y) ** 2 for v in y)
+
+    r2 = 1 - sse / sst if sst > 0 else float("nan")
+
+    if n > k + 1:
+        adj_r2 = 1 - (1 - r2) * (n - 1) / (n - k - 1)
+    else:
+        adj_r2 = float("nan")
+
+    if sse > 0:
+        aic = n * math.log(sse / n) + 2 * k
+        bic = n * math.log(sse / n) + k * math.log(n)
+    else:
+        aic = float("nan")
+        bic = float("nan")
+
+    return {
+        "n": n,
+        "R2": r2,
+        "Adjusted_R2": adj_r2,
+        "RMSE_mm": rmse,
+        "MAE_mm": mae,
+        "AIC": aic,
+        "BIC": bic
+    }
+
+
+def build_design(rows, model, start_date, mean_water):
+    X = []
+    y = []
+
+    for r in rows:
+        t_days = (r["Date"] - start_date).days
+        t_years = t_days / 365.25
+
+        H = r["WaterLevel"] - mean_water
+        T = r["Temperature"]
+
+        if model == "HST":
+            X.append([
+                math.cos(2 * math.pi * t_days / 365.25),
+                math.sin(2 * math.pi * t_days / 365.25),
+                H,
+                H ** 2,
+                H ** 3,
+                H ** 4,
+                t_years,
+                1.0
+            ])
+
+        elif model == "HTT":
+            X.append([
+                T,
+                1.0,
+                H,
+                H ** 2,
+                H ** 3,
+                H ** 4,
+                t_years
+            ])
+
+        y.append(r["Displacement_mm"])
+
+    return X, y
+
+
+data = read_data(input_file)
+
+calibration = [
+    r for r in data
+    if calibration_start <= r["Date"] <= calibration_end
+]
+
+validation = [
+    r for r in data
+    if validation_start <= r["Date"] <= validation_end
+]
+
+if len(calibration) < 20:
+    raise ValueError("Too few calibration records for 2020-2023.")
+
+if len(validation) < 5:
+    raise ValueError("Too few validation records for 2024-2025.")
+
+start_date = calibration[0]["Date"]
+
+# Important: use only the calibration-period mean water level
+mean_water_calibration = sum(r["WaterLevel"] for r in calibration) / len(calibration)
+
+all_metrics_long = []
+all_metrics_table = []
+all_prediction_rows = []
+
+for model in ["HST", "HTT"]:
+
+    X_cal, y_cal = build_design(
+        calibration,
+        model,
+        start_date,
+        mean_water_calibration
+    )
+
+    X_val, y_val = build_design(
+        validation,
+        model,
+        start_date,
+        mean_water_calibration
+    )
+
+    beta = ols_fit(X_cal, y_cal)
+
+    pred_cal = predict(X_cal, beta)
+    pred_val = predict(X_val, beta)
+
+    k = len(beta)
+
+    metrics_cal = calculate_metrics(y_cal, pred_cal, k)
+    metrics_val = calculate_metrics(y_val, pred_val, k)
+
+    # Long-format metrics file
+    for metric_name, metric_value in metrics_cal.items():
+        all_metrics_long.append([model, "Calibration_2020_2023", metric_name, metric_value])
+
+    for metric_name, metric_value in metrics_val.items():
+        all_metrics_long.append([model, "Validation_2024_2025", metric_name, metric_value])
+
+    # Table-format metrics file
+    all_metrics_table.append([
+        model,
+        "Calibration_2020_2023",
+        metrics_cal["n"],
+        metrics_cal["R2"],
+        metrics_cal["Adjusted_R2"],
+        metrics_cal["RMSE_mm"],
+        metrics_cal["MAE_mm"],
+        metrics_cal["AIC"],
+        metrics_cal["BIC"]
+    ])
+
+    all_metrics_table.append([
+        model,
+        "Validation_2024_2025",
+        metrics_val["n"],
+        metrics_val["R2"],
+        metrics_val["Adjusted_R2"],
+        metrics_val["RMSE_mm"],
+        metrics_val["MAE_mm"],
+        metrics_val["AIC"],
+        metrics_val["BIC"]
+    ])
+
+    # Prediction file
+    for i, r in enumerate(calibration):
+        all_prediction_rows.append([
+            r["Date"],
+            "Calibration_2020_2023",
+            model,
+            y_cal[i],
+            pred_cal[i],
+            y_cal[i] - pred_cal[i]
+        ])
+
+    for i, r in enumerate(validation):
+        all_prediction_rows.append([
+            r["Date"],
+            "Validation_2024_2025",
+            model,
+            y_val[i],
+            pred_val[i],
+            y_val[i] - pred_val[i]
+        ])
+
+
+with open(out_metrics_long, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["Model", "Period", "Metric", "Value"])
+    w.writerows(all_metrics_long)
+
+
+with open(out_metrics_table, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow([
+        "Model",
+        "Period",
+        "n",
+        "R2",
+        "Adjusted_R2",
+        "RMSE_mm",
+        "MAE_mm",
+        "AIC",
+        "BIC"
+    ])
+    w.writerows(all_metrics_table)
+
+
+with open(out_predictions, "w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow([
+        "Date",
+        "Period",
+        "Model",
+        "Observed_Displacement_mm",
+        "Predicted_Displacement_mm",
+        "Residual_mm"
+    ])
+    w.writerows(all_prediction_rows)
+
+
+print("Finished temporal validation")
+print("Calibration period: 2020-2023")
+print("Validation period: 2024-2025")
+print("Metrics table saved:")
+print(out_metrics_table)
+print("Predictions saved:")
+print(out_predictions)
